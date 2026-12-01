@@ -6,7 +6,7 @@
 from ccxt.base.exchange import Exchange
 from ccxt.abstract.blofin import ImplicitAPI
 import hashlib
-from ccxt.base.types import ADL, Balances, Currencies, Currency, CurrencyInterface, DepositAddress, Int, LedgerEntry, Leverage, Leverages, LeverageTier, MarginMode, Market, Num, Order, OrderBook, OrderRequest, OrderSide, OrderType, Position, PositionModeInfo, Str, Strings, Ticker, Tickers, FundingRate, Trade, TradingFeeInterface, DepositWithdrawFees, Transaction, FundingRateHistory, TransferEntry
+from ccxt.base.types import ADL, Balances, Currencies, Currency, CurrencyInterface, DepositAddress, Int, LedgerEntry, Leverage, Leverages, LeverageTier, MarginMode, Market, Num, Order, OrderBook, OrderRequest, OrderSide, OrderType, Position, PositionModeInfo, Str, Strings, Ticker, Tickers, FundingRate, Trade, TradingFeeInterface, DepositWithdrawFees, Transaction, FundingRateHistory, MarketInterface, TransferEntry
 from ccxt.base.errors import ExchangeError
 from ccxt.base.errors import AuthenticationError
 from ccxt.base.errors import PermissionDenied
@@ -17,6 +17,7 @@ from ccxt.base.errors import InvalidAddress
 from ccxt.base.errors import InvalidOrder
 from ccxt.base.errors import OrderNotFound
 from ccxt.base.errors import DuplicateOrderId
+from ccxt.base.errors import NotSupported
 from ccxt.base.errors import RateLimitExceeded
 from ccxt.base.errors import ExchangeNotAvailable
 from ccxt.base.errors import InvalidNonce
@@ -37,7 +38,7 @@ class blofin(Exchange, ImplicitAPI):
             'pro': True,
             'has': {
                 'CORS': None,
-                'spot': False,
+                'spot': True,
                 'margin': False,
                 'swap': True,
                 'future': False,
@@ -317,6 +318,10 @@ class blofin(Exchange, ImplicitAPI):
                 'swap': {
                     'taker': self.parse_number('0.00060'),
                     'maker': self.parse_number('0.00020'),
+                },
+                'spot': {
+                    'taker': self.parse_number('0.0010'),
+                    'maker': self.parse_number('0.0010'),
                 },
             },
             'requiredCredentials': {
@@ -604,6 +609,10 @@ class blofin(Exchange, ImplicitAPI):
                     },
                 },
                 'defaultType': 'swap',
+                'fetchMarkets': {
+                    # spot and swap share instrument ids (BTC-USDT), see safeMarket ()
+                    'types': ['swap', 'spot'],
+                },
                 'brokerId': 'ec6dd3a7dd982d0b',
                 'fetchOpenOrders': {
                     'method': 'privateGetTradeOrdersPending',
@@ -638,9 +647,35 @@ class blofin(Exchange, ImplicitAPI):
         :param dict [params]: extra parameters specific to the exchange API endpoint
         :returns dict[]: an array of objects representing market data
         """
-        response = self.publicGetMarketInstruments(params)
-        data = self.safe_list(response, 'data', [])
-        return self.parse_markets(data)
+        fetchMarketsOptions = self.safe_dict(self.options, 'fetchMarkets', {})
+        types = self.safe_list(fetchMarketsOptions, 'types', ['swap'])
+        result = []
+        for i in range(0, len(types)):
+            marketType = self.safe_string(types, i)
+            response: dict
+            if marketType == 'spot':
+                spotRequest = {
+                    'instType': 'SPOT',
+                }
+                response = self.publicGetSpotMarketInstruments(self.extend(spotRequest, params))
+            else:
+                response = self.publicGetMarketInstruments(params)
+            data = self.safe_list(response, 'data', [])
+            result = self.array_concat(result, data)
+        return self.parse_markets(result)
+
+    def safe_market(self, marketId: Str = None, market: Market = None, delimiter: Str = None, marketType: Str = None) -> MarketInterface:
+        """
+ @ignore
+        spot and swap markets share the same instrument id(BTC-USDT), resolve an ambiguous id to the default market type
+        """
+        marketTypeResolved = marketType
+        if (marketTypeResolved is None) and (market is None):
+            marketTypeResolved = self.safe_string(self.options, 'defaultType', 'swap')
+        return super(blofin, self).safe_market(marketId, market, delimiter, marketTypeResolved)
+
+    def is_spot_market(self, market: Market = None) -> bool:
+        return self.safe_bool(market, 'spot', False)
 
     def parse_market(self, market: dict) -> Market:
         id = self.safe_string(market, 'instId')
@@ -668,12 +703,12 @@ class blofin(Exchange, ImplicitAPI):
         fees = self.safe_dict_2(self.fees, type, 'trading', {})
         taker = self.safe_number(fees, 'taker')
         maker = self.safe_number(fees, 'maker')
-        maxLeverage = self.safe_string(market, 'maxLeverage', '100')
+        # spot instruments return maxLeverage null, they are not margin markets
+        maxLeverage = self.safe_string(market, 'maxLeverage', '1' if spot else '100')
         maxLeverage = Precise.string_max(maxLeverage, '1')
         isActive = (self.safe_string(market, 'state') == 'live')
         contractType = self.safe_string(market, 'contractType')
         maxLimitAmount = self.safe_number(market, 'maxLimitSize')
-        maxSpotCost = self.safe_number(market, 'maxMarketSize')  # for spot, market-buy size is denominated in the quote currency, i.e. cost
         return self.safe_market_structure({
             'id': id,
             'symbol': symbol,
@@ -720,7 +755,8 @@ class blofin(Exchange, ImplicitAPI):
                 },
                 'cost': {
                     'min': None,
-                    'max': None if contract else maxSpotCost,
+                    # spot maxMarketSize is a base amount (100 for BTC-USDT), not a cost, so it is not a cost limit
+                    'max': None,
                 },
             },
             'info': market,
@@ -745,7 +781,12 @@ class blofin(Exchange, ImplicitAPI):
         }
         limitValue = 50 if (limit is None) else limit
         request['size'] = limitValue  # max 100
-        response = self.publicGetMarketBooks(self.extend(request, params))
+        response: dict
+        if self.is_spot_market(market):
+            request['instType'] = 'SPOT'
+            response = self.publicGetSpotMarketBooks(self.extend(request, params))
+        else:
+            response = self.publicGetMarketBooks(self.extend(request, params))
         #
         #     {
         #         "code": "0",
@@ -799,8 +840,9 @@ class blofin(Exchange, ImplicitAPI):
         last = self.safe_string(ticker, 'last')
         open = self.safe_string(ticker, 'open24h')
         spot = self.safe_bool(marketResolved, 'spot', False)
-        quoteVolume = self.safe_string(ticker, 'volCurrency24h') if (spot) else None
-        baseVolume = self.safe_string(ticker, 'vol24h')
+        # spot: volCurrency24h is the base volume and vol24h is null, swap: vol24h is the volume in contracts
+        baseVolume = self.safe_string(ticker, 'volCurrency24h') if (spot) else self.safe_string(ticker, 'vol24h')
+        quoteVolume = None
         high = self.safe_string(ticker, 'high24h')
         low = self.safe_string(ticker, 'low24h')
         return self.safe_ticker({
@@ -844,7 +886,12 @@ class blofin(Exchange, ImplicitAPI):
         request = {
             'instId': market['id'],
         }
-        response = self.publicGetMarketTickers(self.extend(request, params))
+        response: dict
+        if self.is_spot_market(market):
+            request['instType'] = 'SPOT'
+            response = self.publicGetSpotMarketTickers(self.extend(request, params))
+        else:
+            response = self.publicGetMarketTickers(self.extend(request, params))
         data = self.safe_list(response, 'data', [])
         first = self.safe_dict(data, 0, {})
         return self.parse_ticker(first, market)
@@ -884,9 +931,28 @@ class blofin(Exchange, ImplicitAPI):
         if self.markets is None:
             self.load_markets()
         symbolsNormalized = self.market_symbols(symbols)
-        response = self.publicGetMarketTickers(params)
-        tickers = self.safe_list(response, 'data', [])
-        return self.parse_tickers(tickers, symbolsNormalized)
+        firstMarket = None
+        if symbolsNormalized is not None:
+            firstSymbol = self.safe_string(symbolsNormalized, 0)
+            if firstSymbol is not None:
+                firstMarket = self.market(firstSymbol)
+        marketType, query = self.handle_market_type_and_params('fetchTickers', firstMarket, params)
+        if marketType != 'spot':
+            response = self.publicGetMarketTickers(query)
+            tickers = self.safe_list(response, 'data', [])
+            return self.parse_tickers(tickers, symbolsNormalized)
+        request = {
+            'instType': 'SPOT',
+        }
+        spotResponse = self.publicGetSpotMarketTickers(self.extend(request, query))
+        spotTickers = self.safe_list(spotResponse, 'data', [])
+        result = {}
+        for i in range(0, len(spotTickers)):
+            rawTicker = self.safe_dict(spotTickers, i, {})
+            spotMarket = self.safe_market(self.safe_string(rawTicker, 'instId'), None, '-', 'spot')
+            ticker = self.parse_ticker(rawTicker, spotMarket)
+            result[ticker['symbol']] = ticker
+        return self.filter_by_array_tickers(result, 'symbol', symbolsNormalized)
 
     def parse_trade(self, trade: dict, market: Market = None) -> Trade:
         #
@@ -1020,7 +1086,10 @@ class blofin(Exchange, ImplicitAPI):
         if limit is not None:
             request['limit'] = limit  # default 100
         method, paramsMethod = self.handle_option_string_and_params(paramsNoPaginate, 'fetchTrades', 'method', 'publicGetMarketTrades')
-        if method == 'publicGetMarketTrades':
+        if self.is_spot_market(market):
+            request['instType'] = 'SPOT'
+            response = self.publicGetSpotMarketTrades(self.extend(request, paramsMethod))
+        elif method == 'publicGetMarketTrades':
             response = self.publicGetMarketTrades(self.extend(request, paramsMethod))
         data = self.safe_list(response, 'data', [])
         return self.parse_trades(data, market, since, limit)
@@ -1085,7 +1154,12 @@ class blofin(Exchange, ImplicitAPI):
         if until is not None:
             request['after'] = until
             query = self.omit(query, 'until')
-        response = self.publicGetMarketCandles(self.extend(request, query))
+        response: dict
+        if self.is_spot_market(market):
+            request['instType'] = 'SPOT'
+            response = self.publicGetSpotMarketCandles(self.extend(request, query))
+        else:
+            response = self.publicGetMarketCandles(self.extend(request, query))
         data = self.safe_list(response, 'data', [])
         return self.parse_ohlcvs(data, market, timeframe, since, limitResolved)
 
@@ -1333,7 +1407,12 @@ class blofin(Exchange, ImplicitAPI):
         """
         if self.markets is None:
             self.load_markets()
-        accountType, paramsAccountType = self.handle_option_string_and_params_2(params, 'fetchBalance', 'accountType', 'type')
+        accountTypeOption, paramsAccountType = self.handle_option_string_and_params_2(params, 'fetchBalance', 'accountType', 'type')
+        accountType = accountTypeOption
+        if accountType is None:
+            defaultType = self.safe_string(self.options, 'defaultType', 'swap')
+            if defaultType == 'spot':
+                accountType = 'spot'
         request = {
         }
         response: dict
@@ -1351,6 +1430,8 @@ class blofin(Exchange, ImplicitAPI):
         if side is None:
             raise ArgumentsRequired(self.id + ' requires a side argument')
         market = self.market(symbol)
+        if self.is_spot_market(market):
+            return self.create_spot_order_request(symbol, type, side, amount, price, params)
         request = {
             'instId': market['id'],
             'side': side,
@@ -1408,6 +1489,50 @@ class blofin(Exchange, ImplicitAPI):
                 request['reduceOnly'] = True
             query = self.omit(query, ['stopLossPrice', 'takeProfitPrice', 'triggerPrice'])
         return self.extend(request, query)
+
+    def create_spot_order_request(self, symbol: Str, type: Str, side: Str, amount: Num, price: Num = None, params: dict = {}) -> dict:
+        market = self.market(symbol)
+        triggerPriceAny = self.safe_string_n(params, ['triggerPrice', 'stopLossPrice', 'takeProfitPrice'])
+        hasStopLoss = self.safe_dict(params, 'stopLoss') is not None
+        hasTakeProfit = self.safe_dict(params, 'takeProfit') is not None
+        if (triggerPriceAny is not None) or hasStopLoss or hasTakeProfit:
+            raise NotSupported(self.id + ' createOrder() does not support trigger, stop loss or take profit orders for spot markets')
+        request = {
+            'instType': 'SPOT',
+            'instId': market['id'],
+            'side': side,
+            'size': self.amount_to_precision(symbol, amount),
+            'brokerId': self.safe_string(self.options, 'brokerId', 'ec6dd3a7dd982d0b'),
+        }
+        timeInForce = self.safe_string_upper(params, 'timeInForce')
+        isMarketOrder = (type == 'market')
+        postOnly = False
+        query = self.omit(params, ['timeInForce', 'marginMode', 'reduceOnly', 'hedged', 'positionSide'])
+        postOnly, query = self.handle_post_only(isMarketOrder, type == 'post_only', query)
+        if isMarketOrder:
+            request['orderType'] = 'market'
+            # the size of a spot market buy defaults to quote currency units, the unified amount is in base currency units
+            request['targetCurrency'] = 'base_currency'
+        else:
+            orderType = 'limit'
+            if postOnly:
+                orderType = 'post_only'
+            elif (timeInForce == 'IOC') or (type == 'ioc'):
+                orderType = 'ioc'
+            elif (timeInForce == 'FOK') or (type == 'fok'):
+                orderType = 'fok'
+            request['orderType'] = orderType
+            request['price'] = self.price_to_precision(symbol, price)
+        return self.extend(request, query)
+
+    def parse_spot_orders(self, orders: list, symbol: Str = None, since: Int = None, limit: Int = None) -> list[Order]:
+        # spot and swap share instrument ids, so each spot order is parsed against its spot market explicitly
+        result = []
+        for i in range(0, len(orders)):
+            rawOrder = self.safe_dict(orders, i, {})
+            spotMarket = self.safe_market(self.safe_string(rawOrder, 'instId'), None, '-', 'spot')
+            result.append(self.parse_order(rawOrder, spotMarket))
+        return self.filter_by_symbol_since_limit(self.sort_by(result, 'timestamp'), symbol, since, limit)
 
     def parse_order_status(self, status: Str) -> Str:
         statuses = {
@@ -1486,8 +1611,9 @@ class blofin(Exchange, ImplicitAPI):
         status = self.parse_order_status(self.safe_string(order, 'state'))
         feeCostString = self.safe_string(order, 'fee')
         amount = self.safe_string(order, 'size')
+        isSpot = self.is_spot_market(marketResolved)
         contractSize = self.safe_string(marketResolved, 'contractSize')
-        baseAmount = Precise.string_mul(contractSize, filled)
+        baseAmount = filled if isSpot else Precise.string_mul(contractSize, filled)
         cost = None
         if average is not None:
             cost = Precise.string_mul(average, baseAmount)
@@ -1495,10 +1621,16 @@ class blofin(Exchange, ImplicitAPI):
         fee = None
         if feeCostString is not None:
             feeCostSigned = Precise.string_abs(feeCostString)
-            feeCurrencyId = self.safe_string(order, 'feeCcy')
-            feeCurrencyCode = self.safe_currency_code(feeCurrencyId)
+            feeCurrencyId = self.safe_string_2(order, 'feeCcy', 'feeCurrency')
+            feeCurrencyCode = None
+            if feeCurrencyId == 'base_currency':
+                feeCurrencyCode = self.safe_string(marketResolved, 'base')
+            elif feeCurrencyId == 'quote_currency':
+                feeCurrencyCode = self.safe_string(marketResolved, 'quote')
+            else:
+                feeCurrencyCode = self.safe_currency_code(feeCurrencyId)
             if feeCurrencyCode is None:
-                feeCurrencyCode = self.safe_string(marketResolved, 'settle')
+                feeCurrencyCode = self.safe_string(marketResolved, 'quote') if isSpot else self.safe_string(marketResolved, 'settle')
             fee = {
                 'cost': self.parse_number(feeCostSigned),
                 'currency': feeCurrencyCode,
@@ -1511,6 +1643,9 @@ class blofin(Exchange, ImplicitAPI):
         takeProfitPrice = self.safe_number(order, 'tpTriggerPrice')
         reduceOnlyRaw = self.safe_string(order, 'reduceOnly')
         reduceOnly = (reduceOnlyRaw == 'true')
+        amountResolved = amount
+        if isSpot and (type == 'market') and (self.safe_string(order, 'targetCurrency') == 'quote_currency'):
+            amountResolved = None  # size is a quote amount (cost) for this market buy
         return self.safe_order({
             'info': order,
             'id': id,
@@ -1530,7 +1665,7 @@ class blofin(Exchange, ImplicitAPI):
             'takeProfitPrice': takeProfitPrice,
             'average': average,
             'cost': cost,
-            'amount': amount,
+            'amount': amountResolved,
             'filled': filled,
             'remaining': None,
             'status': status,
@@ -1583,7 +1718,10 @@ class blofin(Exchange, ImplicitAPI):
         reduceOnly = self.safe_bool(paramsTpsl, 'reduceOnly')
         if reduceOnly is not None:
             paramsTpsl['reduceOnly'] = 'true' if reduceOnly else 'false'
-        if isCombinedSlTp:
+        if self.is_spot_market(market):
+            spotRequest = self.create_spot_order_request(symbol, type, side, amount, price, self.omit(paramsTpsl, 'reduceOnly'))
+            response = self.privatePostSpotTradeOrder(spotRequest)
+        elif isCombinedSlTp:
             tpslRequest = self.create_tpsl_order_request(symbol, type, side, amount, price, paramsTpsl)
             response = self.privatePostTradeOrderTpsl(tpslRequest)
         elif isTriggerOrder or isSlOrTp:
@@ -1684,6 +1822,13 @@ class blofin(Exchange, ImplicitAPI):
             elif isTrigger:
                 request['algoId'] = self.number_to_string(id)
         query = self.omit(params, ['orderId', 'clientOrderId', 'stop', 'trigger', 'tpsl'])
+        if self.is_spot_market(market):
+            if isTrigger or isTpsl:
+                raise NotSupported(self.id + ' cancelOrder() does not support trigger or tpsl orders for spot markets')
+            request['instType'] = 'SPOT'
+            spotResponse = self.privatePostSpotTradeCancelOrder(self.extend(request, query))
+            spotData = self.safe_dict(spotResponse, 'data', {})
+            return self.parse_order(spotData, market)
         if isTpsl:
             tpslResponse = self.cancel_orders([id], symbol, params)
             first = self.safe_dict(tpslResponse, 0)
@@ -1713,6 +1858,8 @@ class blofin(Exchange, ImplicitAPI):
         for i in range(0, len(orders)):
             rawOrder = self.safe_dict(orders, i)
             marketId = self.safe_string(rawOrder, 'symbol')
+            if self.is_spot_market(self.market(marketId)):
+                raise NotSupported(self.id + ' createOrders() is not supported for spot markets')
             type = self.safe_string(rawOrder, 'type')
             side = self.safe_string(rawOrder, 'side')
             amount = self.safe_number(rawOrder, 'amount')
@@ -1753,6 +1900,8 @@ class blofin(Exchange, ImplicitAPI):
         if self.markets is None:
             self.load_markets()
         market = self.market(symbol)
+        if self.is_spot_market(market):
+            raise NotSupported(self.id + ' editOrder() is not supported for spot markets')
         request = {
             'instId': market['id'],
         }
@@ -1851,7 +2000,12 @@ class blofin(Exchange, ImplicitAPI):
             request['orderId'] = id
         query = self.omit(params, ['clientOrderId', 'tpsl', 'TPSL'])
         response: dict
-        if isTpsl:
+        if self.is_spot_market(market):
+            if isTpsl:
+                raise NotSupported(self.id + ' fetchOrder() does not support tpsl orders for spot markets')
+            request['instType'] = 'SPOT'
+            response = self.privateGetSpotTradeOrderDetail(self.extend(request, query))
+        elif isTpsl:
             response = self.privateGetTradeOrderTpslDetail(self.extend(request, query))
         else:
             response = self.privateGetTradeOrderDetail(self.extend(request, query))
@@ -1893,6 +2047,14 @@ class blofin(Exchange, ImplicitAPI):
         isTpSl = self.safe_bool_2(paramsPaginate, 'tpsl', 'TPSL', False)
         method, paramsMethod = self.handle_option_string_and_params(paramsPaginate, 'fetchOpenOrders', 'method', 'privateGetTradeOrdersPending')
         query = self.omit(paramsMethod, ['method', 'stop', 'trigger', 'tpsl', 'TPSL'])
+        marketType, queryType = self.handle_market_type_and_params('fetchOpenOrders', market, query)
+        if marketType == 'spot':
+            if isTpSl or isTrigger:
+                raise NotSupported(self.id + ' fetchOpenOrders() does not support trigger or tpsl orders for spot markets')
+            request['instType'] = 'SPOT'
+            spotResponse = self.privateGetSpotTradeOrdersPending(self.extend(request, queryType))
+            spotData = self.safe_list(spotResponse, 'data', [])
+            return self.parse_spot_orders(spotData, symbol, since, limit)
         response: dict
         if (isTpSl) or (method == 'privateGetTradeOrdersTpslPending'):
             response = self.privateGetTradeOrdersTpslPending(self.extend(request, query))
@@ -2671,6 +2833,8 @@ class blofin(Exchange, ImplicitAPI):
         if self.markets is None:
             self.load_markets()
         market = self.market(symbol)
+        if self.is_spot_market(market):
+            raise NotSupported(self.id + ' cancelOrders() is not supported for spot markets')
         request = []
         method = self.handle_option('cancelOrders', 'method', 'privatePostTradeCancelBatchOrders')
         clientOrderIds = self.parse_ids(self.safe_value(params, 'clientOrderId'))
@@ -3257,6 +3421,14 @@ class blofin(Exchange, ImplicitAPI):
         isTrigger = self.safe_bool_n(paramsPaginate, ['stop', 'trigger', 'tpsl', 'TPSL'], False)
         method, paramsMethod = self.handle_option_string_and_params(paramsPaginate, 'fetchClosedOrders', 'method', 'privateGetTradeOrdersHistory')
         query = self.omit(paramsMethod, ['method', 'stop', 'trigger', 'tpsl', 'TPSL'])
+        marketType, queryType = self.handle_market_type_and_params('fetchClosedOrders', market, query)
+        if marketType == 'spot':
+            if isTrigger:
+                raise NotSupported(self.id + ' fetchClosedOrders() does not support trigger or tpsl orders for spot markets')
+            request['instType'] = 'SPOT'
+            spotResponse = self.privateGetSpotTradeOrdersHistory(self.extend(request, queryType))
+            spotData = self.safe_list(spotResponse, 'data', [])
+            return self.parse_spot_orders(spotData, symbol, since, limit)
         response: dict
         if (isTrigger) or (method == 'privateGetTradeOrdersTpslHistory'):
             response = self.privateGetTradeOrdersTpslHistory(self.extend(request, query))
